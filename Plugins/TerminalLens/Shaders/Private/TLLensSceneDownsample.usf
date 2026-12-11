@@ -1,0 +1,26 @@
+#include "/Engine/Private/Common.ush"
+
+Texture2D InputTexture;
+SamplerState InputSampler;
+float2 TapOffset;
+float2 UVMin;
+float2 UVMax;
+
+// 4 bilinear taps around the pixel: each tap already averages 2x2 input pixels,
+// so together they average the whole area under one output pixel.
+void MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = UVAndScreenPos.xy;
+
+	float3 C = 0;
+	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2(-TapOffset.x, -TapOffset.y), UVMin, UVMax), 0).rgb;
+	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2( TapOffset.x, -TapOffset.y), UVMin, UVMax), 0).rgb;
+	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2(-TapOffset.x,  TapOffset.y), UVMin, UVMax), 0).rgb;
+	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2( TapOffset.x,  TapOffset.y), UVMin, UVMax), 0).rgb;
+	C *= 0.25;
+
+	// Guard against NaN / Inf from the scene so one bad pixel can't poison the whole blur.
+	C = min(max(C, 0.0), 65000.0);
+
+	OutColor = float4(C, 1.0);
+}
