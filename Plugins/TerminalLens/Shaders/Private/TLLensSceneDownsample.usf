@@ -5,6 +5,7 @@ SamplerState InputSampler;
 float2 TapOffset;
 float2 UVMin;
 float2 UVMax;
+float MaxValue; // per-channel cap (pre-exposed), like the engine's SceneColor copy for translucency
 
 // 4 bilinear taps around the pixel: each tap already averages 2x2 input pixels,
 // so together they average the whole area under one output pixel.
@@ -13,10 +14,10 @@ void MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0, out float4 OutColor
 	const float2 UV = UVAndScreenPos.xy;
 
 	float3 C = 0;
-	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2(-TapOffset.x, -TapOffset.y), UVMin, UVMax), 0).rgb;
-	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2( TapOffset.x, -TapOffset.y), UVMin, UVMax), 0).rgb;
-	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2(-TapOffset.x,  TapOffset.y), UVMin, UVMax), 0).rgb;
-	C += InputTexture.SampleLevel(InputSampler, clamp(UV + float2( TapOffset.x,  TapOffset.y), UVMin, UVMax), 0).rgb;
+	C += min(InputTexture.SampleLevel(InputSampler, clamp(UV + float2(-TapOffset.x, -TapOffset.y), UVMin, UVMax), 0).rgb, MaxValue);
+	C += min(InputTexture.SampleLevel(InputSampler, clamp(UV + float2( TapOffset.x, -TapOffset.y), UVMin, UVMax), 0).rgb, MaxValue);
+	C += min(InputTexture.SampleLevel(InputSampler, clamp(UV + float2(-TapOffset.x,  TapOffset.y), UVMin, UVMax), 0).rgb, MaxValue);
+	C += min(InputTexture.SampleLevel(InputSampler, clamp(UV + float2( TapOffset.x,  TapOffset.y), UVMin, UVMax), 0).rgb, MaxValue);
 	C *= 0.25;
 
 	// Guard against NaN / Inf from the scene so one bad pixel can't poison the whole blur.

@@ -3,11 +3,11 @@
 	"Version": 1,
 	"VersionName": "0.1",
 	"FriendlyName": "TerminalLens",
-	"Description": "Lens effects for Terminal War",
+	"Description": "Lens effects for Terminal War (lens blood and more).",
 	"Category": "Rendering",
 	"CreatedBy": "",
 	"CanContainContent": true,
-	"IsBetaVersion": true,
+	"IsBetaVersion": false,
 	"Installed": false,
 	"Modules": [
 		{
@@ -15,10 +15,5 @@
 			"Type": "Runtime",
 			"LoadingPhase": "PostConfigInit"
 		}
-	],
-	"CreatedByURL": "",
-	"DocsURL": "",
-	"MarketplaceURL": "",
-	"SupportURL": "",
-	"IsExperimentalVersion": false
+	]
 }

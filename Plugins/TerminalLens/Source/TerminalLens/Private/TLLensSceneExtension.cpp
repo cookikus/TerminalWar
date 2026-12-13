@@ -18,6 +18,15 @@ static TAutoConsoleVariable<int32> CVarTLLensBlurPasses(
 	TEXT("Number of blur passes on the TerminalLens scene texture (default 6)."),
 	ECVF_RenderThreadSafe);
 
+// Brightness cap applied when the full-res scene is first read (per channel, pre-exposed units).
+// The engine's SceneColor copy for translucent materials stores at most 10 (MaterialTemplate.ush:
+// DecodeSceneColorForMaterialNode = pow(x, 4) * 10), so 10 makes the lens effects see the same light
+// range as the old SceneColor-based blur: the sun still glows, but no longer floods the whole area.
+static TAutoConsoleVariable<float> CVarTLLensMaxSceneValue(
+	TEXT("r.TerminalLens.MaxSceneValue"), 10.0f,
+	TEXT("Per-channel brightness cap (pre-exposed) when reading the scene for TerminalLens (default 10, 0 = no cap)."),
+	ECVF_RenderThreadSafe);
+
 // ---------------------------------------------------------------------------------------------
 // Pixel shader: 4 bilinear taps = box average of the input area covered by one output pixel.
 // ---------------------------------------------------------------------------------------------
@@ -33,6 +42,7 @@ public:
 		SHADER_PARAMETER(FVector2f, TapOffset)
 		SHADER_PARAMETER(FVector2f, UVMin)
 		SHADER_PARAMETER(FVector2f, UVMax)
+		SHADER_PARAMETER(float, MaxValue)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -53,7 +63,8 @@ static FScreenPassTexture AddLensDownsamplePass(
 	const FSceneView& View,
 	const FScreenPassTexture& Input,
 	FRDGTextureRef OutputTexture,
-	float TapSpread)
+	float TapSpread,
+	float MaxValue = 65000.0f)
 {
 	const FScreenPassTextureViewport InputViewport(Input);
 	const FScreenPassTextureViewport OutputViewport(OutputTexture->Desc.Extent);
@@ -74,6 +85,7 @@ static FScreenPassTexture AddLensDownsamplePass(
 		FMath::Max(Ratio.Y * 0.25f, 0.5f) * TapSpread * InTexel.Y);
 	Params->UVMin = FVector2f((InputViewport.Rect.Min.X + 0.5f) * InTexel.X, (InputViewport.Rect.Min.Y + 0.5f) * InTexel.Y);
 	Params->UVMax = FVector2f((InputViewport.Rect.Max.X - 0.5f) * InTexel.X, (InputViewport.Rect.Max.Y - 0.5f) * InTexel.Y);
+	Params->MaxValue = MaxValue;
 	Params->RenderTargets[0] = FRenderTargetBinding(OutputTexture, ERenderTargetLoadAction::ENoAction);
 
 	TShaderMapRef<FTLLensDownsamplePS> PixelShader(GetGlobalShaderMap(View.GetFeatureLevel()));
@@ -170,15 +182,20 @@ FScreenPassTexture FTLLensSceneExtension::AfterMotionBlur_RenderThread(FRDGBuild
 		{
 			const FIntPoint TargetSize(TargetRHI->GetSizeX(), TargetRHI->GetSizeY());
 
+			// The cap is applied only in the first pass, i.e. when the full-res scene is read.
+			const float MaxSceneValue = CVarTLLensMaxSceneValue.GetValueOnRenderThread();
+			float FirstPassMax = MaxSceneValue > 0.0f ? MaxSceneValue : 65000.0f;
+
 			// 1) Box-downsample by 4 while still bigger than 4x the target (every pixel is averaged, so a tiny sun becomes a soft blob).
 			while (Current.ViewRect.Width() > TargetSize.X * 4 && Current.ViewRect.Height() > TargetSize.Y * 4)
 			{
 				const FIntPoint Size(FMath::Max(Current.ViewRect.Width() / 4, 1), FMath::Max(Current.ViewRect.Height() / 4, 1));
-				Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, Size, TEXT("TL_LensSceneDown")), 1.0f);
+				Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, Size, TEXT("TL_LensSceneDown")), 1.0f, FirstPassMax);
+				FirstPassMax = 65000.0f;
 			}
 
 			// 2) Last downsample to the target size.
-			Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, TargetSize, TEXT("TL_LensSceneSmall")), 1.0f);
+			Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, TargetSize, TEXT("TL_LensSceneSmall")), 1.0f, FirstPassMax);
 
 			// 3) Blur passes (each one averages 4 taps 1 texel away). The last one writes into the user render target.
 			const int32 BlurPasses = FMath::Clamp(CVarTLLensBlurPasses.GetValueOnRenderThread(), 1, 16);
