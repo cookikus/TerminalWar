@@ -18,6 +18,13 @@ static TAutoConsoleVariable<int32> CVarTLLensBlurPasses(
 	TEXT("Number of blur passes on the TerminalLens scene texture (default 6)."),
 	ECVF_RenderThreadSafe);
 
+// Blur passes on the medium copy (r.TerminalLens.MidBlurPasses). 0 = plain ~1/4 downsample.
+// Each pass widens the blur smoothly by ~1 texel of the medium target, with no sparse-tap ghosting.
+static TAutoConsoleVariable<int32> CVarTLLensMidBlurPasses(
+	TEXT("r.TerminalLens.MidBlurPasses"), 3,
+	TEXT("Number of blur passes on the TerminalLens medium scene texture (default 3)."),
+	ECVF_RenderThreadSafe);
+
 // Brightness cap applied when the full-res scene is first read (per channel, pre-exposed units).
 // The engine's SceneColor copy for translucent materials stores at most 10 (MaterialTemplate.ush:
 // DecodeSceneColorForMaterialNode = pow(x, 4) * 10), so 10 makes the lens effects see the same light
@@ -141,19 +148,29 @@ void FTLLensSceneExtension::SetTarget(UTextureRenderTarget2D* InTarget)
 	}
 }
 
+void FTLLensSceneExtension::SetMidTarget(UTextureRenderTarget2D* InTarget)
+{
+	if (GTLLensSceneExtension.IsValid())
+	{
+		GTLLensSceneExtension->MidTarget = InTarget;
+	}
+}
+
 bool FTLLensSceneExtension::IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const
 {
-	return Target.IsValid();
+	return Target.IsValid() || MidTarget.IsValid();
 }
 
 void FTLLensSceneExtension::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
 {
 	// Game thread: hand the render target resource to the render thread.
 	FTextureRenderTargetResource* Resource = Target.IsValid() ? Target->GameThread_GetRenderTargetResource() : nullptr;
+	FTextureRenderTargetResource* MidResource = MidTarget.IsValid() ? MidTarget->GameThread_GetRenderTargetResource() : nullptr;
 	ENQUEUE_RENDER_COMMAND(TLLensSceneSetTarget)(
-		[this, Resource](FRHICommandListImmediate&)
+		[this, Resource, MidResource](FRHICommandListImmediate&)
 		{
 			TargetResource_RT = Resource;
+			MidTargetResource_RT = MidResource;
 		});
 }
 
@@ -171,8 +188,10 @@ FScreenPassTexture FTLLensSceneExtension::AfterMotionBlur_RenderThread(FRDGBuild
 {
 	FTextureRenderTargetResource* Resource = TargetResource_RT;
 	FRHITexture* TargetRHI = Resource ? Resource->GetRenderTargetTexture().GetReference() : nullptr;
+	FTextureRenderTargetResource* MidResource = MidTargetResource_RT;
+	FRHITexture* MidRHI = MidResource ? MidResource->GetRenderTargetTexture().GetReference() : nullptr;
 
-	if (TargetRHI)
+	if (TargetRHI || MidRHI)
 	{
 		RDG_EVENT_SCOPE(GraphBuilder, "TL_LensScene");
 
@@ -180,33 +199,71 @@ FScreenPassTexture FTLLensSceneExtension::AfterMotionBlur_RenderThread(FRDGBuild
 
 		if (Current.IsValid())
 		{
-			const FIntPoint TargetSize(TargetRHI->GetSizeX(), TargetRHI->GetSizeY());
-
 			// The cap is applied only in the first pass, i.e. when the full-res scene is read.
 			const float MaxSceneValue = CVarTLLensMaxSceneValue.GetValueOnRenderThread();
 			float FirstPassMax = MaxSceneValue > 0.0f ? MaxSceneValue : 65000.0f;
 
-			// 1) Box-downsample by 4 while still bigger than 4x the target (every pixel is averaged, so a tiny sun becomes a soft blob).
-			while (Current.ViewRect.Width() > TargetSize.X * 4 && Current.ViewRect.Height() > TargetSize.Y * 4)
+			// Medium copy: written once, from the first ~1/4 step of the chain (or from the full frame if there is no chain).
+			bool bMidDone = (MidRHI == nullptr);
+			auto WriteMid = [&](const FScreenPassTexture& Source, float MaxValue)
 			{
-				const FIntPoint Size(FMath::Max(Current.ViewRect.Width() / 4, 1), FMath::Max(Current.ViewRect.Height() / 4, 1));
-				Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, Size, TEXT("TL_LensSceneDown")), 1.0f, FirstPassMax);
-				FirstPassMax = 65000.0f;
-			}
+				if (!bMidDone)
+				{
+					FRDGTextureRef MidTexture = RegisterExternalTexture(GraphBuilder, MidRHI, TEXT("TL_LensSceneMidTarget"));
+					const FIntPoint MidSize(MidRHI->GetSizeX(), MidRHI->GetSizeY());
+					const int32 MidPasses = FMath::Clamp(CVarTLLensMidBlurPasses.GetValueOnRenderThread(), 0, 16);
+					if (MidPasses == 0)
+					{
+						AddLensDownsamplePass(GraphBuilder, View, Source, MidTexture, 1.0f, MaxValue);
+					}
+					else
+					{
+						// Downsample to the medium size, then blur passes; the last one writes into the user target.
+						FScreenPassTexture Mid = AddLensDownsamplePass(GraphBuilder, View, Source, CreateTempTexture(GraphBuilder, MidSize, TEXT("TL_LensSceneMidDown")), 1.0f, MaxValue);
+						for (int32 PassIndex = 0; PassIndex < MidPasses - 1; ++PassIndex)
+						{
+							Mid = AddLensDownsamplePass(GraphBuilder, View, Mid, CreateTempTexture(GraphBuilder, MidSize, TEXT("TL_LensSceneMidBlur")), 2.0f);
+						}
+						AddLensDownsamplePass(GraphBuilder, View, Mid, MidTexture, 2.0f);
+					}
+					GraphBuilder.SetTextureAccessFinal(MidTexture, ERHIAccess::SRVMask);
+					bMidDone = true;
+				}
+			};
 
-			// 2) Last downsample to the target size.
-			Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, TargetSize, TEXT("TL_LensSceneSmall")), 1.0f, FirstPassMax);
-
-			// 3) Blur passes (each one averages 4 taps 1 texel away). The last one writes into the user render target.
-			const int32 BlurPasses = FMath::Clamp(CVarTLLensBlurPasses.GetValueOnRenderThread(), 1, 16);
-			for (int32 PassIndex = 0; PassIndex < BlurPasses - 1; ++PassIndex)
+			if (!TargetRHI)
 			{
-				Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, TargetSize, TEXT("TL_LensSceneBlur")), 2.0f);
+				// Only the medium copy is wanted: one pass from the full frame.
+				WriteMid(Current, FirstPassMax);
 			}
+			else
+			{
+				const FIntPoint TargetSize(TargetRHI->GetSizeX(), TargetRHI->GetSizeY());
 
-			FRDGTextureRef TargetTexture = RegisterExternalTexture(GraphBuilder, TargetRHI, TEXT("TL_LensSceneTarget"));
-			AddLensDownsamplePass(GraphBuilder, View, Current, TargetTexture, 2.0f);
-			GraphBuilder.SetTextureAccessFinal(TargetTexture, ERHIAccess::SRVMask);
+				// 1) Box-downsample by 4 while still bigger than 4x the target (every pixel is averaged, so a tiny sun becomes a soft blob).
+				while (Current.ViewRect.Width() > TargetSize.X * 4 && Current.ViewRect.Height() > TargetSize.Y * 4)
+				{
+					const FIntPoint Size(FMath::Max(Current.ViewRect.Width() / 4, 1), FMath::Max(Current.ViewRect.Height() / 4, 1));
+					Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, Size, TEXT("TL_LensSceneDown")), 1.0f, FirstPassMax);
+					FirstPassMax = 65000.0f;
+					WriteMid(Current, FirstPassMax); // first step (~1/4 of the screen) -> medium copy
+				}
+				WriteMid(Current, FirstPassMax); // no downsample step ran (tiny window)
+
+				// 2) Last downsample to the target size.
+				Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, TargetSize, TEXT("TL_LensSceneSmall")), 1.0f, FirstPassMax);
+
+				// 3) Blur passes (each one averages 4 taps 1 texel away). The last one writes into the user render target.
+				const int32 BlurPasses = FMath::Clamp(CVarTLLensBlurPasses.GetValueOnRenderThread(), 1, 16);
+				for (int32 PassIndex = 0; PassIndex < BlurPasses - 1; ++PassIndex)
+				{
+					Current = AddLensDownsamplePass(GraphBuilder, View, Current, CreateTempTexture(GraphBuilder, TargetSize, TEXT("TL_LensSceneBlur")), 2.0f);
+				}
+
+				FRDGTextureRef TargetTexture = RegisterExternalTexture(GraphBuilder, TargetRHI, TEXT("TL_LensSceneTarget"));
+				AddLensDownsamplePass(GraphBuilder, View, Current, TargetTexture, 2.0f);
+				GraphBuilder.SetTextureAccessFinal(TargetTexture, ERHIAccess::SRVMask);
+			}
 		}
 	}
 

@@ -15,6 +15,7 @@ public:
 	static void Create();
 	static void Destroy();
 	static void SetTarget(UTextureRenderTarget2D* InTarget);
+	static void SetMidTarget(UTextureRenderTarget2D* InTarget);
 
 	// ISceneViewExtension
 	virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override;
@@ -28,7 +29,9 @@ private:
 
 	// Game thread
 	TWeakObjectPtr<UTextureRenderTarget2D> Target;
+	TWeakObjectPtr<UTextureRenderTarget2D> MidTarget; // medium-blur copy (~1/4 of the screen), e.g. for the low-health effect
 
 	// Render thread
 	FTextureRenderTargetResource* TargetResource_RT = nullptr;
+	FTextureRenderTargetResource* MidTargetResource_RT = nullptr;
 };

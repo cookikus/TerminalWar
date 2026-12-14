@@ -21,4 +21,12 @@ class TERMINALLENS_API UTLLensSceneLibrary : public UBlueprintFunctionLibrary
 public:
 	UFUNCTION(BlueprintCallable, Category = "TerminalLens")
 	static void SetLensSceneTarget(UTextureRenderTarget2D* Target);
+
+	/**
+	 * Optional second, sharper copy of the same frame (taken from the first ~1/4 downsample step, no extra blur passes).
+	 * Use a render target of about 640x360, RGBA16f, Clamp. For effects that need a moderate blur (low health edge blur).
+	 * Pass None to stop it.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "TerminalLens")
+	static void SetLensSceneMidTarget(UTextureRenderTarget2D* Target);
 };
